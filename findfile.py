@@ -47,7 +47,7 @@ from textual.widgets import (
     Static,
 )
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 # -----------------------------------------------------------------------------
 # Configuration
@@ -890,6 +890,16 @@ class SearchEngine:
                                 entry.name.startswith(".") or entry.name in IGNORED_DIRS
                             ):
                                 continue
+                            if (
+                                self.search_name
+                                and entry.name.lower().endswith(".app")
+                                and (self.ext_filter is None or "app" in self.ext_filter)
+                            ):
+                                with self._counter_lock:
+                                    self._files_scanned += 1
+                                if self._name_matches(entry.name, has_wildcard):
+                                    if not self._emit_name_match(entry, result_queue):
+                                        return
                             subdirs.append(entry.path)
                             continue
 
@@ -1443,6 +1453,11 @@ class FilePreviewModal(ModalScreen[None]):
         """Load a syntax-highlighted window around the matching line."""
         path = Path(self.result.file_path)
         try:
+            if path.suffix.lower() == ".app" and path.is_dir():
+                return Static(
+                    "[italic #ffb000]Application bundle. Use Open to launch it "
+                    "or Reveal to show it in Finder.[/]"
+                )
             is_regular = path.is_file()
         except OSError:
             is_regular = False

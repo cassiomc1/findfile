@@ -11,6 +11,9 @@ import asyncio
 import contextlib
 import io
 import os
+import plistlib
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -80,6 +83,27 @@ def _run_engine(root: str, query: str, **kwargs):
     )
     scanned, found, elapsed = engine.run()
     return engine, collected, scanned, found, elapsed
+
+
+def _installer_fixture(root: Path):
+    project = root / "project"
+    _write_tree(str(project), {
+        "findfile.py": '__version__ = "9.9.9"\nprint(__version__)\n',
+        "requirements.txt": "textual>=0.82.0\nrich>=13.0.0\n",
+        "assets/AppIcon.icns": b"test icon",
+    })
+    script = project / "build_app.sh"
+    source = Path(__file__).with_name("build_app.sh").read_text()
+    register = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    script.write_text(source.replace(register, str(root / "no-lsregister")))
+    target = root / "Applications" / "FindFile.app"
+    _write_tree(str(target), {"Contents/old-version.txt": "keep old app\n"})
+    plist = target / "Contents" / "Info.plist"
+    plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.cassio.findfile"}, fmt=plistlib.FMT_BINARY))
+    tools = root / "tools"
+    tools.mkdir()
+    env = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}", HOME=str(root / "home"))
+    return script, target, tools, env
 
 
 def _fake_header(column_key: str):
@@ -413,6 +437,67 @@ def test_ignored_directories() -> None:
             "index.js",
             "secret.txt",
         }
+
+
+def test_app_bundles_match_by_name() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_tree(tmp, {
+            "Example Editor.app/Contents/Info.plist": "metadata\n",
+            "Nested/Other.APP/Contents/Info.plist": "metadata\n",
+            "Example Folder/readme.txt": "ordinary folder\n",
+        })
+        for query, options, expected in [
+            ("example", {}, {"Example Editor.app"}),
+            ("*.app", {}, {"Example Editor.app", "Other.APP"}),
+            (r"Editor\.app$", {"use_regex": True}, {"Example Editor.app"}),
+            ("example", {"case_sensitive": True}, set()),
+            ("example", {"ext_filter": {"app"}}, {"Example Editor.app"}),
+            ("example", {"ext_filter": {"txt"}}, set()),
+        ]:
+            _, results, _, found, _ = _run_engine(tmp, query, **options)
+            assert {result.file_name for result in results} == expected
+            assert found == len(expected)
+            assert all(result.match_type == "name" for result in results)
+
+
+def test_app_bundle_contents_remain_searchable() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_tree(tmp, {"Example.app/Contents/readme.txt": "needle\n"})
+        _, results, _, found, _ = _run_engine(tmp, "readme")
+        assert found == 1 and results[0].file_name == "readme.txt"
+        _, results, _, found, _ = _run_engine(
+            tmp, "needle", search_name=False, search_content=True
+        )
+        assert found == 1 and results[0].match_type == "content"
+
+
+def test_app_bundles_respect_ignored_directories_and_result_cap() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_tree(tmp, {
+            "Visible.app/Contents/Info.plist": "metadata\n",
+            ".hidden/Secret.app/Contents/Info.plist": "metadata\n",
+            "node_modules/Cache.app/Contents/Info.plist": "metadata\n",
+        })
+        _, results, _, found, _ = _run_engine(tmp, "*.app")
+        assert found == 1 and results[0].file_name == "Visible.app"
+        _, results, _, found, _ = _run_engine(tmp, "*.app", ignore_caches=False)
+        assert found == 3 == len(results)
+        engine, results, _, found, _ = _run_engine(
+            tmp, "*.app", ignore_caches=False, max_results=1
+        )
+        assert engine.limit_reached and found == 1 == len(results)
+
+
+def test_overlapping_search_roots_do_not_duplicate_results() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        _write_tree(tmp, {
+            "Example.app/Contents/Info.plist": "metadata\n",
+            "Tools/helper": "script\n",
+        })
+        _, results, _, found, _ = _run_engine(
+            tmp, "*", extra_roots=[tmp, str(Path(tmp) / "Tools")]
+        )
+        assert found == 3 == len({result.file_path for result in results})
 
 
 def test_symlinked_files_are_searched() -> None:
@@ -790,6 +875,103 @@ def test_format_print_line() -> None:
     assert format_print_line(content_hit, "/r") == f"{os.path.normpath('/r/a/b.txt')}:7:hi"
 
 
+def test_installer_unknown_option_exits_with_error() -> None:
+    script = Path(__file__).with_name("build_app.sh")
+    result = subprocess.run(["bash", str(script), "--unknown-option"], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and "Unknown option" in result.stdout
+
+
+def test_macos_installer_preserves_old_app_on_failure() -> None:
+    if sys.platform != "darwin":
+        return
+    for command in ("cp", "mv"):
+        with tempfile.TemporaryDirectory(prefix="findfile installer ") as tmp:
+            root = Path(tmp).resolve()
+            script, target, tools, env = _installer_fixture(root)
+            wrapper = tools / command
+            if command == "cp":
+                wrapper.write_text("#!/bin/bash\nexit 7\n")
+            else:
+                wrapper.write_text(
+                    '#!/bin/bash\nif [[ "$1" == */FindFile.app && "$2" == */Applications/FindFile.app ]]; then exit 7; fi\n'
+                    'exec /bin/mv "$@"\n'
+                )
+            wrapper.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(script), "--target", str(target), "--no-cli"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode != 0, result.stdout
+            assert (target / "Contents" / "old-version.txt").read_text() == "keep old app\n"
+            assert not list(target.parent.glob(".FindFile-build.*"))
+
+
+def test_macos_installer_retains_backup_when_rollback_fails() -> None:
+    if sys.platform != "darwin":
+        return
+    with tempfile.TemporaryDirectory(prefix="findfile installer ") as tmp:
+        root = Path(tmp).resolve()
+        script, target, tools, env = _installer_fixture(root)
+        wrapper = tools / "mv"
+        wrapper.write_text(
+            '#!/bin/bash\nif [[ "$2" == */Applications/FindFile.app ]]; then exit 7; fi\n'
+            'exec /bin/mv "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        result = subprocess.run(
+            ["bash", str(script), "--target", str(target), "--no-cli"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode != 0 and "Backup retained at:" in result.stderr
+        backups = list(target.parent.glob(".FindFile-build.*/previous.app"))
+        assert len(backups) == 1
+        assert (backups[0] / "Contents" / "old-version.txt").read_text() == "keep old app\n"
+
+
+def test_macos_installer_replaces_bundle_and_uses_final_cli_path() -> None:
+    if sys.platform != "darwin":
+        return
+    with tempfile.TemporaryDirectory(prefix="findfile installer ") as tmp:
+        root = Path(tmp).resolve()
+        script, target, _, env = _installer_fixture(root)
+        result = subprocess.run(
+            ["bash", str(script), "--target", str(target)],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (target / "Contents" / "old-version.txt").exists()
+        info = plistlib.loads((target / "Contents" / "Info.plist").read_bytes())
+        assert info["CFBundleShortVersionString"] == "9.9.9"
+        assert not list(target.parent.glob(".FindFile-build.*"))
+        cli = root / "home" / ".local" / "bin" / "findfile"
+        result = subprocess.run([str(cli), "--version"], env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0 and result.stdout.strip() == "9.9.9"
+
+
+def test_macos_installer_rejects_unrelated_bundle_and_symlink() -> None:
+    if sys.platform != "darwin":
+        return
+    with tempfile.TemporaryDirectory(prefix="findfile installer ") as tmp:
+        root = Path(tmp).resolve()
+        script, target, _, env = _installer_fixture(root)
+        plist = target / "Contents" / "Info.plist"
+        plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.example.other"}))
+        result = subprocess.run(
+            ["bash", str(script), "--target", str(target), "--no-cli"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode != 0 and "not a FindFile bundle" in result.stdout
+        assert (target / "Contents" / "old-version.txt").exists()
+        alias = target.parent / "Alias.app"
+        alias.symlink_to(target)
+        result = subprocess.run(
+            ["bash", str(script), "--target", str(alias), "--no-cli"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode != 0 and "symlink" in result.stdout
+        assert alias.is_symlink() and (target / "Contents" / "old-version.txt").exists()
+
+
 def test_cli_parser_defaults() -> None:
     args = build_parser().parse_args([])
     assert args.folder == "."
@@ -823,6 +1005,77 @@ def test_app_search_and_counters() -> None:
                 assert "Done" in _widget_text(app.query_one("#lbl_status", Label))
                 assert "2 matches" in _widget_text(app.query_one("#pill_matches", Label))
                 assert app.query_one("#empty_hint").display is False
+
+    asyncio.run(scenario())
+
+
+def test_apps_scope_searches_bundles_and_restores_folder() -> None:
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "Documents"
+            apps = root / "Applications"
+            tools = root / "bin"
+            _write_tree(str(folder), {"editor_notes.txt": "notes\n"})
+            _write_tree(str(apps), {"Editor.app/Contents/Info.plist": "metadata\n"})
+            _write_tree(str(tools), {"editor-cli": "script\n"})
+            app = FindFileApp(initial_folder=str(folder))
+            async with app.run_test(size=(160, 50)) as pilot:
+                await pilot.pause()
+                app.query_one("#input_query", Input).value = "editor"
+                with mock.patch("findfile.app_search_dirs", return_value=[str(apps), str(tools)]):
+                    await pilot.click("#btn_apps")
+                    await _wait_for_idle(app, pilot)
+                    assert app.app_scope
+                    assert {result.file_name for result in app.results_map.values()} == {
+                        "Editor.app", "editor-cli",
+                    }
+                    assert app.query_one("#input_folder", Input).value == str(folder)
+                    table = app.query_one("#results_table", DataTable)
+                    bundle_row = next(
+                        row for row in range(table.row_count)
+                        if _cell_plain(table.get_row_at(row)[2]) == "Editor.app"
+                    )
+                    table.move_cursor(row=bundle_row)
+                    table.focus()
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    assert isinstance(app.screen, FilePreviewModal)
+                    preview = app.screen._build_preview_widget()
+                    assert "Application bundle" in _widget_text(preview)
+                    with mock.patch("findfile.open_file_in_system", return_value=True) as opener:
+                        await pilot.press("o")
+                        await pilot.pause()
+                        opener.assert_called_once_with(str(apps / "Editor.app"))
+                    await pilot.press("escape")
+                    await pilot.click("#btn_apps")
+                    await _wait_for_idle(app, pilot)
+                assert not app.app_scope
+                assert {result.file_name for result in app.results_map.values()} == {"editor_notes.txt"}
+
+    asyncio.run(scenario())
+
+
+def test_apps_scope_empty_query_and_missing_locations() -> None:
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = FindFileApp(initial_folder=tmp)
+            messages = []
+            app.notify = lambda message, **kwargs: messages.append(str(message))
+            async with app.run_test(size=(160, 50)) as pilot:
+                await pilot.pause()
+                with mock.patch("findfile.app_search_dirs", return_value=[tmp]):
+                    await pilot.click("#btn_apps")
+                    await pilot.pause()
+                    assert app.app_scope and not app.is_searching
+                    assert app.focused is app.query_one("#input_query", Input)
+                    assert "type a term" in _widget_text(app.query_one("#lbl_status", Label))
+                    await pilot.click("#btn_apps")
+                with mock.patch("findfile.app_search_dirs", return_value=[]):
+                    await pilot.click("#btn_apps")
+                    await pilot.pause()
+                    assert not app.app_scope and not app.is_searching
+                    assert any("No app folders" in message for message in messages)
 
     asyncio.run(scenario())
 
