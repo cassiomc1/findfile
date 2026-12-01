@@ -1059,23 +1059,54 @@ def test_apps_scope_searches_bundles_and_restores_folder() -> None:
 def test_apps_scope_empty_query_and_missing_locations() -> None:
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            app = FindFileApp(initial_folder=tmp)
-            messages = []
-            app.notify = lambda message, **kwargs: messages.append(str(message))
-            async with app.run_test(size=(160, 50)) as pilot:
-                await pilot.pause()
-                with mock.patch("findfile.app_search_dirs", return_value=[tmp]):
-                    await pilot.click("#btn_apps")
+            for locations in ([tmp], []):
+                app = FindFileApp(initial_folder=tmp)
+                messages = []
+                app.notify = lambda message, **kwargs: messages.append(str(message))
+                async with app.run_test(size=(160, 50)) as pilot:
                     await pilot.pause()
-                    assert app.app_scope and not app.is_searching
-                    assert app.focused is app.query_one("#input_query", Input)
-                    assert "type a term" in _widget_text(app.query_one("#lbl_status", Label))
-                    await pilot.click("#btn_apps")
-                with mock.patch("findfile.app_search_dirs", return_value=[]):
-                    await pilot.click("#btn_apps")
+                    with mock.patch("findfile.app_search_dirs", return_value=locations):
+                        await pilot.click("#btn_apps")
+                        await pilot.pause()
+                    assert not app.is_searching
+                    if locations:
+                        assert app.app_scope
+                        assert app.focused is app.query_one("#input_query", Input)
+                        assert "type a term" in _widget_text(app.query_one("#lbl_status", Label))
+                    else:
+                        assert not app.app_scope
+                        assert any("No app folders" in message for message in messages)
+
+    asyncio.run(scenario())
+
+
+def test_app_compact_layout_keeps_apps_and_preview_controls_visible() -> None:
+    async def scenario() -> None:
+        for size in ((80, 24), (100, 30)):
+            with tempfile.TemporaryDirectory() as tmp:
+                _write_tree(tmp, {"Example.app/Contents/Info.plist": "metadata\n"})
+                app = FindFileApp(initial_folder=tmp)
+                async with app.run_test(size=size) as pilot:
                     await pilot.pause()
-                    assert not app.app_scope and not app.is_searching
-                    assert any("No app folders" in message for message in messages)
+                    app.query_one("#input_query", Input).value = "Example"
+                    with mock.patch("findfile.app_search_dirs", return_value=[tmp]):
+                        assert await pilot.click("#btn_apps")
+                        await _wait_for_idle(app, pilot)
+                    table = app.query_one("#results_table", DataTable)
+                    assert table.row_count == 1
+                    assert table.content_region.height >= 2
+                    button = app.query_one("#btn_apps")
+                    assert button.region.right <= app.size.width
+                    table.focus()
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    assert isinstance(app.screen, FilePreviewModal)
+                    assert await pilot.click("#btn_close")
+                    await pilot.pause()
+                    assert not isinstance(app.screen, FilePreviewModal)
+                    await pilot.resize_terminal(160, 50)
+                    await pilot.pause()
+                    assert not app.has_class("compact")
 
     asyncio.run(scenario())
 

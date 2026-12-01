@@ -1900,6 +1900,34 @@ class FindFileApp(App):
         margin: 0 1 0 0;
     }
 
+    .compact #search_panel {
+        padding: 0 1;
+        margin-top: 0;
+    }
+
+    .compact .form_row, .compact #options_row {
+        margin-bottom: 0;
+    }
+
+    .compact #options_row Checkbox {
+        border: none;
+        padding: 0;
+        margin-right: 0;
+    }
+
+    .compact #btn_apps {
+        padding: 0 1;
+    }
+
+    .compact #status_bar {
+        margin-top: 0;
+    }
+
+    .compact #preview_actions Button {
+        min-width: 8;
+        width: auto;
+    }
+
     HelpModal {
         align: center middle;
         background: rgba(2, 4, 2, 0.88);
@@ -2073,7 +2101,7 @@ class FindFileApp(App):
         table.add_column("Match", key="snippet", width=44)
         table.add_column("Size", key="size", width=9)
         table.add_column("Relative path", key="rel_path", width=28)
-        self._resize_columns(self.size.width)
+        self._resize_columns(self.size.width, self.size.height)
 
         if self.initial_query:
             self.start_search()
@@ -2081,10 +2109,11 @@ class FindFileApp(App):
             self.query_one("#input_query", Input).focus()
 
     def on_resize(self, event) -> None:
-        self._resize_columns(event.size.width)
+        self._resize_columns(event.size.width, event.size.height)
 
-    def _resize_columns(self, available_width: int) -> None:
+    def _resize_columns(self, available_width: int, available_height: int) -> None:
         """Give the flexible columns room that matches the terminal width."""
+        self.set_class(available_width < 110 or available_height < 30, "compact")
         table = self.query_one("#results_table", DataTable)
         columns = table.ordered_columns
         if not columns:
