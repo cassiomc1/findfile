@@ -24,7 +24,7 @@ Options:
   --no-cli           Do not install the 'findfile' terminal command
   -h, --help         Show this help
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "Unknown option: $1"
-            usage
+            usage 1
             ;;
     esac
 done
@@ -83,7 +83,22 @@ if [[ ! -w "$TARGET_PARENT" ]]; then
     echo "Try: $0 --user"
     exit 1
 fi
-TARGET_APP="$(cd "$TARGET_PARENT" && pwd)/$(basename "$TARGET_APP")"
+TARGET_PARENT="$(cd "$TARGET_PARENT" && pwd)"
+TARGET_APP="$TARGET_PARENT/$(basename "$TARGET_APP")"
+
+validate_destination() {
+    if [[ -L "$TARGET_APP" ]]; then
+        echo "Error: $TARGET_APP is a symlink; refusing to replace it."
+        exit 1
+    fi
+    if [[ -e "$TARGET_APP" ]]; then
+        if [[ ! -d "$TARGET_APP" || "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TARGET_APP/Contents/Info.plist" 2>/dev/null || true)" != "com.cassio.findfile" ]]; then
+            echo "Error: $TARGET_APP exists and is not a FindFile bundle."
+            exit 1
+        fi
+    fi
+}
+validate_destination
 
 # 1. Make sure the icon exists
 ICON_PATH="$SCRIPT_DIR/assets/AppIcon.icns"
@@ -97,22 +112,33 @@ if [[ ! -f "$ICON_PATH" ]]; then
     python3 "$SCRIPT_DIR/scripts/generate_icon.py" "$ICON_PATH"
 fi
 
-# 2. Create the .app bundle directories
-CONTENTS_DIR="$TARGET_APP/Contents"
+# 2. Build beside the destination so the completed bundle can be renamed into place.
+STAGING_DIR="$(mktemp -d "$TARGET_PARENT/.FindFile-build.XXXXXX")"
+STAGED_APP="$STAGING_DIR/$APP_NAME.app"
+BACKUP_APP="$STAGING_DIR/previous.app"
+SWAP_COMPLETE=false
+
+cleanup() {
+    local status=$?
+    trap - EXIT HUP INT TERM
+    if [[ "$SWAP_COMPLETE" != true && -e "$BACKUP_APP" ]]; then
+        if [[ -e "$TARGET_APP" || -L "$TARGET_APP" ]] || ! mv "$BACKUP_APP" "$TARGET_APP"; then
+            echo "Error: could not restore the previous bundle. Backup retained at: $BACKUP_APP" >&2
+            rm -rf "$STAGED_APP" || true
+            exit 1
+        fi
+    fi
+    rm -rf "$STAGING_DIR" || true
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+CONTENTS_DIR="$STAGED_APP/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-
-# Replace an older FindFile bundle cleanly so stale files never linger, but
-# refuse to touch a bundle that belongs to another app.
-if [[ -d "$CONTENTS_DIR" ]]; then
-    if grep -q "<string>com.cassio.findfile</string>" "$CONTENTS_DIR/Info.plist" 2>/dev/null; then
-        echo "Replacing the existing FindFile bundle..."
-        rm -rf "$CONTENTS_DIR"
-    else
-        echo "Error: $TARGET_APP exists and is not a FindFile bundle."
-        exit 1
-    fi
-fi
 
 echo "Creating bundle directories..."
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
@@ -247,7 +273,30 @@ open -a Terminal "$RESOURCES/findfile.command"
 EOF
 chmod +x "$MACOS_DIR/FindFile"
 
-# 7. Register the app with Launch Services
+# 7. Validate the completed bundle, then swap it into place with rollback protection.
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$CONTENTS_DIR/Info.plist" 2>/dev/null || true)" != "com.cassio.findfile" ||
+      ! -s "$RESOURCES_DIR/AppIcon.icns" || ! -s "$RESOURCES_DIR/findfile.py" ||
+      ! -s "$RESOURCES_DIR/requirements.txt" || ! -x "$RESOURCES_DIR/findfile.command" ||
+      ! -x "$MACOS_DIR/FindFile" ]]; then
+    echo "Error: the staged FindFile bundle is incomplete or invalid."
+    exit 1
+fi
+bash -n "$RESOURCES_DIR/findfile.command"
+bash -n "$MACOS_DIR/FindFile"
+
+# Recheck before replacing in case the destination changed while packaging.
+validate_destination
+if [[ -e "$TARGET_APP" ]]; then
+    echo "Replacing the existing FindFile bundle..."
+    mv "$TARGET_APP" "$BACKUP_APP"
+fi
+if ! mv "$STAGED_APP" "$TARGET_APP"; then
+    echo "Error: could not install the staged FindFile bundle." >&2
+    exit 1
+fi
+SWAP_COMPLETE=true
+
+# Register only the successfully installed bundle with Launch Services.
 touch "$TARGET_APP"
 if [[ -x "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister" ]]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" 2>/dev/null || true
@@ -260,7 +309,7 @@ if [[ "$INSTALL_CLI" == true ]]; then
     CLI_BIN_DIR="$HOME/.local/bin"
     mkdir -p "$CLI_BIN_DIR"
     CLI_PATH="$CLI_BIN_DIR/findfile"
-    APP_PY_Q="$(printf '%q' "$RESOURCES_DIR/findfile.py")"
+    APP_PY_Q="$(printf '%q' "$TARGET_APP/Contents/Resources/findfile.py")"
     FALLBACK_PY_Q="$(printf '%q' "$SCRIPT_DIR/findfile.py")"
 
     cat << EOF > "$CLI_PATH"
